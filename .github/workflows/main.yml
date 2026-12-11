@@ -48,7 +48,7 @@ jobs:
           fi
 
           mkdir -p www
-          rsync -a --exclude='.git/' --exclude='.github/' --exclude='www/' --exclude='android/' --exclude='node_modules/' --exclude='package.json' --exclude='package-lock.json' --exclude='capacitor.config.json' ./ www/
+          rsync -a --exclude='.git/' --exclude='.github/' --exclude='www/' --exclude='android/' --exclude='node_modules/' --exclude='package.json' --exclude='package-lock.json' --exclude='capacitor.config.json' --exclude='google-services.json' ./ www/
           cp "$HTML_FILE" www/index.html
 
           npm init -y
@@ -94,6 +94,79 @@ jobs:
 
           npx cap sync android
           npx @capacitor/assets generate --android
+
+      - name: Integrate Firebase Analytics
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # The Firebase config must be in the Android app module, not the web assets.
+          test -f google-services.json || {
+            echo "ERROR: google-services.json is missing from the repository root."
+            exit 1
+          }
+
+          mkdir -p android/app
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          config = json.loads(Path("google-services.json").read_text())
+          expected_package = "com.interexive.easy"
+          clients = config.get("client", [])
+          packages = [
+              item.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              for item in clients
+          ]
+          if expected_package not in packages:
+              raise SystemExit(
+                  "ERROR: google-services.json does not contain Android package "
+                  + expected_package + ". Found: " + ", ".join(str(x) for x in packages)
+              )
+
+          Path("android/app/google-services.json").write_text(
+              Path("google-services.json").read_text()
+          )
+
+          # Register the Google Services Gradle plugin at project level.
+          root_gradle = Path("android/build.gradle")
+          root_text = root_gradle.read_text()
+          plugin_id = "com.google.gms.google-services"
+          if plugin_id not in root_text:
+              root_text = (
+                  "plugins {\n"
+                  "    id 'com.google.gms.google-services' version '4.6.0' apply false\n"
+                  "}\n\n"
+              ) + root_text
+              root_gradle.write_text(root_text)
+
+          # Add Firebase Analytics to the app module while preserving Unity Ads.
+          app_gradle = Path("android/app/build.gradle")
+          app_text = app_gradle.read_text()
+          bom = "implementation platform('com.google.firebase:firebase-bom:35.2.0')"
+          analytics = "implementation 'com.google.firebase:firebase-analytics'"
+          if bom not in app_text or analytics not in app_text:
+              if "dependencies {" not in app_text:
+                  raise SystemExit("ERROR: dependencies block not found in android/app/build.gradle")
+              additions = []
+              if bom not in app_text:
+                  additions.append(bom)
+              if analytics not in app_text:
+                  additions.append(analytics)
+              app_text = app_text.replace(
+                  "dependencies {",
+                  "dependencies {\n    " + "\n    ".join(additions),
+                  1
+              )
+
+          # Apply the plugin after the app module has been configured.
+          apply_line = "apply plugin: 'com.google.gms.google-services'"
+          if apply_line not in app_text:
+              app_text += "\n\n" + apply_line + "\n"
+          app_gradle.write_text(app_text)
+
+          print("Firebase Analytics configured for com.interexive.easy.")
+          PY
 
       - name: Integrate Unity Ads
         shell: bash
