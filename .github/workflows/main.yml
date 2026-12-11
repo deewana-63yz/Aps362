@@ -100,72 +100,149 @@ jobs:
         run: |
           set -euo pipefail
 
-          # The Firebase config must be in the Android app module, not the web assets.
-          test -f google-services.json || {
-            echo "ERROR: google-services.json is missing from the repository root."
+          test -s google-services.json || {
+            echo "ERROR: google-services.json was not found in the repository root."
             exit 1
           }
 
-          mkdir -p android/app
           python3 - <<'PY'
           import json
+          import re
           from pathlib import Path
 
-          config = json.loads(Path("google-services.json").read_text())
-          expected_package = "com.interexive.easy"
-          clients = config.get("client", [])
-          packages = [
-              item.get("client_info", {}).get("android_client_info", {}).get("package_name")
-              for item in clients
+          package_name = "com.interexive.easy"
+          source_json = Path("google-services.json")
+          config = json.loads(source_json.read_text(encoding="utf-8"))
+
+          client_packages = [
+              client.get("client_info", {})
+                    .get("android_client_info", {})
+                    .get("package_name")
+              for client in config.get("client", [])
           ]
-          if expected_package not in packages:
+
+          if package_name not in client_packages:
               raise SystemExit(
-                  "ERROR: google-services.json does not contain Android package "
-                  + expected_package + ". Found: " + ", ".join(str(x) for x in packages)
+                  "ERROR: google-services.json does not contain package "
+                  + package_name
+                  + ". Found: "
+                  + ", ".join(str(value) for value in client_packages)
               )
 
-          Path("android/app/google-services.json").write_text(
-              Path("google-services.json").read_text()
+          android_dir = Path("android")
+          app_dir = android_dir / "app"
+          root_gradle = android_dir / "build.gradle"
+          app_gradle = app_dir / "build.gradle"
+
+          if not root_gradle.is_file() or not app_gradle.is_file():
+              raise SystemExit(
+                  "ERROR: Capacitor Android Gradle files were not generated. "
+                  "Check the preceding 'npx cap add android' step."
+              )
+
+          # Capacitor 7's Android template already applies the Google Services
+          # plugin when app/google-services.json exists. Put the file in place
+          # before Gradle configures the app.
+          app_dir.mkdir(parents=True, exist_ok=True)
+          (app_dir / "google-services.json").write_text(
+              source_json.read_text(encoding="utf-8"),
+              encoding="utf-8"
           )
 
-          # Register the Google Services Gradle plugin at project level.
-          root_gradle = Path("android/build.gradle")
-          root_text = root_gradle.read_text()
-          plugin_id = "com.google.gms.google-services"
-          if plugin_id not in root_text:
-              root_text = (
-                  "plugins {\n"
-                  "    id 'com.google.gms.google-services' version '4.6.0' apply false\n"
-                  "}\n\n"
-              ) + root_text
-              root_gradle.write_text(root_text)
+          # Capacitor 7 uses the legacy buildscript classpath syntax.
+          # Update the template's existing declaration; do not add a second
+          # plugins {} block (that can conflict with the template's classpath).
+          root_text = root_gradle.read_text(encoding="utf-8")
+          plugin_pattern = re.compile(
+              r"(?m)^([ \t]*)classpath\s+['\"]com\.google\.gms:google-services:[^'\"]+['\"]\s*$"
+          )
+          root_text, plugin_count = plugin_pattern.subn(
+              r"\1classpath 'com.google.gms:google-services:4.6.0'",
+              root_text
+          )
 
-          # Add Firebase Analytics to the app module while preserving Unity Ads.
-          app_gradle = Path("android/app/build.gradle")
-          app_text = app_gradle.read_text()
-          bom = "implementation platform('com.google.firebase:firebase-bom:35.2.0')"
-          analytics = "implementation 'com.google.firebase:firebase-analytics'"
-          if bom not in app_text or analytics not in app_text:
-              if "dependencies {" not in app_text:
-                  raise SystemExit("ERROR: dependencies block not found in android/app/build.gradle")
-              additions = []
-              if bom not in app_text:
-                  additions.append(bom)
-              if analytics not in app_text:
-                  additions.append(analytics)
-              app_text = app_text.replace(
-                  "dependencies {",
-                  "dependencies {\n    " + "\n    ".join(additions),
-                  1
+          if plugin_count == 0:
+              dependencies_match = re.search(
+                  r"(?s)(buildscript\s*\{.*?dependencies\s*\{)",
+                  root_text
+              )
+              if not dependencies_match:
+                  raise SystemExit(
+                      "ERROR: Could not find buildscript.dependencies in android/build.gradle."
+                  )
+              insert_at = dependencies_match.end()
+              root_text = (
+                  root_text[:insert_at]
+                  + "\n        classpath 'com.google.gms:google-services:4.6.0'"
+                  + root_text[insert_at:]
+              )
+          elif plugin_count > 1:
+              raise SystemExit(
+                  "ERROR: More than one Google Services plugin declaration was found."
               )
 
-          # Apply the plugin after the app module has been configured.
-          apply_line = "apply plugin: 'com.google.gms.google-services'"
-          if apply_line not in app_text:
-              app_text += "\n\n" + apply_line + "\n"
-          app_gradle.write_text(app_text)
+          root_gradle.write_text(root_text, encoding="utf-8")
 
-          print("Firebase Analytics configured for com.interexive.easy.")
+          # Add Firebase Analytics using the current Firebase Android BoM.
+          app_text = app_gradle.read_text(encoding="utf-8")
+          dependencies_match = re.search(
+              r"(?m)^([ \t]*)dependencies\s*\{",
+              app_text
+          )
+          if not dependencies_match:
+              raise SystemExit(
+                  "ERROR: Could not find dependencies block in android/app/build.gradle."
+              )
+
+          # Keep this idempotent if the build step is ever reused with a
+          # checked-in Android project.
+          bom_line = "implementation platform('com.google.firebase:firebase-bom:35.2.0')"
+          analytics_line = "implementation 'com.google.firebase:firebase-analytics'"
+
+          has_bom = re.search(
+              r"(?m)^\s*implementation\s*(?:platform\()?['\"]com\.google\.firebase:firebase-bom:",
+              app_text
+          )
+          has_analytics = re.search(
+              r"(?m)^\s*implementation\s+['\"]com\.google\.firebase:firebase-analytics['\"]",
+              app_text
+          )
+
+          additions = []
+          if not has_bom:
+              additions.append(bom_line)
+          if not has_analytics:
+              additions.append(analytics_line)
+
+          if additions:
+              indent = dependencies_match.group(1) + "    "
+              insertion = "\n" + "\n".join(indent + line for line in additions)
+              insert_at = dependencies_match.end()
+              app_text = app_text[:insert_at] + insertion + app_text[insert_at:]
+
+          # Capacitor 7's generated app/build.gradle already contains a
+          # conditional apply for this plugin when google-services.json exists.
+          # Add a direct fallback only if a different template omits it.
+          if "com.google.gms.google-services" not in app_text:
+              app_plugin = re.search(
+                  r"(?m)^apply plugin:\s*['\"]com\.android\.application['\"]\s*$",
+                  app_text
+              )
+              if not app_plugin:
+                  raise SystemExit(
+                      "ERROR: Could not locate the Android application plugin line."
+                  )
+              app_text = (
+                  app_text[:app_plugin.end()]
+                  + "\napply plugin: 'com.google.gms.google-services'"
+                  + app_text[app_plugin.end():]
+              )
+
+          app_gradle.write_text(app_text, encoding="utf-8")
+
+          print("Firebase config validated for " + package_name)
+          print("Google Services Gradle plugin configured.")
+          print("Firebase Analytics dependency configured.")
           PY
 
       - name: Integrate Unity Ads
