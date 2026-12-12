@@ -557,8 +557,7 @@ jobs:
           PY
 
           npx cap copy android
-          
-      - name: Configure Firebase Analytics
+                - name: Configure Firebase Analytics
         shell: bash
         run: |
           set -euo pipefail
@@ -568,94 +567,166 @@ jobs:
             exit 1
           }
 
-          mkdir -p android/app
-          cp google-services.json android/app/google-services.json
-
           python3 - <<'PY'
           from pathlib import Path
           import json
+          import re
 
-          config = json.loads(Path("google-services.json").read_text())
+          PACKAGE_NAME = "com.interexive.easy"
+          GOOGLE_SERVICES_VERSION = "4.6.0"
+          FIREBASE_BOM_VERSION = "35.3.0"
 
-          package = "com.interexive.easy"
+          json_file = Path("google-services.json")
+          root_file = Path("android/build.gradle")
+          app_file = Path("android/app/build.gradle")
+
+          for file in (json_file, root_file, app_file):
+              if not file.is_file():
+                  raise SystemExit(f"Required file not found: {file}")
+
+          config = json.loads(json_file.read_text(encoding="utf-8"))
           clients = config.get("client", [])
+          package_matches = any(
+              client.get("client_info", {})
+                    .get("android_client_info", {})
+                    .get("package_name") == PACKAGE_NAME
+              for client in clients
+          )
 
-          if not any(
-              c.get("client_info", {})
-               .get("android_client_info", {})
-               .get("package_name") == package
-              for c in clients
-          ):
-              raise SystemExit("Firebase package name mismatch!")
+          if not package_matches:
+              raise SystemExit(
+                  "Firebase package name mismatch. "
+                  f"Expected {PACKAGE_NAME} in google-services.json."
+              )
 
-          root = Path("android/build.gradle")
-          app = Path("android/app/build.gradle")
-
-          root_text = root.read_text()
-          app_text = app.read_text()
-
-          def find_block(text, start):
-              opening = text.index("{", start)
+          def find_block(text, keyword, search_from=0):
+              match = re.search(
+                  r"\b" + re.escape(keyword) + r"\s*\{",
+                  text[search_from:]
+              )
+              if not match:
+                  raise SystemExit(f"Could not find {keyword} {{ block")
+              start = search_from + match.start()
+              opening = search_from + match.end() - 1
               depth = 0
-              for i in range(opening, len(text)):
-                  if text[i] == "{":
+              for index in range(opening, len(text)):
+                  if text[index] == "{":
                       depth += 1
-                  elif text[i] == "}":
+                  elif text[index] == "}":
                       depth -= 1
                       if depth == 0:
-                          return opening, i
-              raise ValueError("Unclosed Gradle block")
+                          return start, opening, index
+              raise SystemExit(f"Unclosed {keyword} {{ block")
 
-          bs = root_text.find("buildscript")
-          if bs < 0:
-              raise SystemExit("Existing buildscript block not found")
+          # Add/update the plugin in the EXISTING root buildscript block.
+          # Do not create another buildscript block.
+          root_text = root_file.read_text(encoding="utf-8")
+          _, bs_open, bs_close = find_block(root_text, "buildscript")
+          buildscript_text = root_text[bs_open + 1:bs_close]
+          _, dep_open, dep_close = find_block(buildscript_text, "dependencies")
+          dependencies_text = buildscript_text[dep_open + 1:dep_close]
 
-          _, bs_end = find_block(root_text, bs)
-          section = root_text[bs:bs_end + 1]
-          dep = section.find("dependencies")
+          classpath_pattern = re.compile(
+              r"""(?m)^[ \t]*classpath[ \t]+["']com\.google\.gms:google-services:[^"']+["'][ \t]*$"""
+          )
+          classpath_line = (
+              "        classpath 'com.google.gms:google-services:"
+              + GOOGLE_SERVICES_VERSION
+              + "'"
+          )
 
-          if dep < 0:
-              raise SystemExit("Buildscript dependencies not found")
-
-          _, dep_end = find_block(section, dep)
-
-          if "com.google.gms:google-services" not in section:
-              section = (
-                  section[:dep_end] +
-                  "\n        classpath 'com.google.gms:google-services:4.6.0'\n    " +
-                  section[dep_end:]
+          if classpath_pattern.search(dependencies_text):
+              dependencies_text = classpath_pattern.sub(
+                  classpath_line, dependencies_text
+              )
+          else:
+              close_indent_match = re.search(r"\n([ \t]*)$", dependencies_text)
+              close_indent = close_indent_match.group(1) if close_indent_match else "    "
+              dependencies_text = (
+                  dependencies_text.rstrip()
+                  + "\n"
+                  + classpath_line
+                  + "\n"
+                  + close_indent
               )
 
-          root_text = root_text[:bs] + section + root_text[bs_end + 1:]
-          root.write_text(root_text)
+          buildscript_text = (
+              buildscript_text[:dep_open + 1]
+              + dependencies_text
+              + buildscript_text[dep_close:]
+          )
+          root_text = (
+              root_text[:bs_open + 1]
+              + buildscript_text
+              + root_text[bs_close:]
+          )
+          root_file.write_text(root_text, encoding="utf-8")
 
-          dep = app_text.find("dependencies")
-          if dep < 0:
-              raise SystemExit("App dependencies block not found")
+          # Add/update Firebase Analytics dependencies in app/build.gradle.
+          app_text = app_file.read_text(encoding="utf-8")
+          _, app_dep_open, app_dep_close = find_block(app_text, "dependencies")
+          app_dependencies = app_text[app_dep_open + 1:app_dep_close]
 
-          _, dep_end = find_block(app_text, dep)
+          bom_pattern = re.compile(
+              r"com\.google\.firebase:firebase-bom:[0-9.]+"
+          )
+          if bom_pattern.search(app_dependencies):
+              app_dependencies = bom_pattern.sub(
+                  "com.google.firebase:firebase-bom:" + FIREBASE_BOM_VERSION,
+                  app_dependencies,
+                  count=1,
+              )
+          else:
+              indent_match = re.search(r"(?m)^([ \t]+)\S", app_dependencies)
+              entry_indent = indent_match.group(1) if indent_match else "    "
+              close_indent_match = re.search(r"\n([ \t]*)$", app_dependencies)
+              close_indent = close_indent_match.group(1) if close_indent_match else ""
+              app_dependencies = (
+                  app_dependencies.rstrip()
+                  + "\n"
+                  + entry_indent
+                  + "implementation platform('com.google.firebase:firebase-bom:"
+                  + FIREBASE_BOM_VERSION
+                  + "')"
+                  + "\n"
+                  + close_indent
+              )
 
-          firebase = """
-              implementation platform('com.google.firebase:firebase-bom:35.3.0')
-              implementation 'com.google.firebase:firebase-analytics'
-          """
+          if "com.google.firebase:firebase-analytics" not in app_dependencies:
+              indent_match = re.search(r"(?m)^([ \t]+)\S", app_dependencies)
+              entry_indent = indent_match.group(1) if indent_match else "    "
+              app_dependencies = (
+                  app_dependencies.rstrip()
+                  + "\n"
+                  + entry_indent
+                  + "implementation 'com.google.firebase:firebase-analytics'"
+                  + "\n"
+              )
 
-          if "firebase-analytics" not in app_text:
+          app_text = (
+              app_text[:app_dep_open + 1]
+              + app_dependencies
+              + app_text[app_dep_close:]
+          )
+
+          # Apply the Google Services plugin at app level, only if not already applied.
+          plugin_pattern = re.compile(
+              r"""(?m)^[ \t]*(?:apply[ \t]+plugin[ \t]*:[ \t]*["']com\.google\.gms\.google-services["']|id[ \t]*\(?[ \t]*["']com\.google\.gms\.google-services["'])"""
+          )
+          if not plugin_pattern.search(app_text):
               app_text = (
-                  app_text[:dep_end] +
-                  firebase +
-                  "\n    " +
-                  app_text[dep_end:]
+                  app_text.rstrip()
+                  + "\n\napply plugin: 'com.google.gms.google-services'\n"
               )
 
-          if "com.google.gms.google-services" not in app_text:
-              app_text += "\napply plugin: 'com.google.gms.google-services'\n"
-
-          app.write_text(app_text)
-
-          print("Firebase Analytics configured successfully.")
+          app_file.write_text(app_text, encoding="utf-8")
+          print("Firebase Analytics Gradle configuration completed.")
           PY
-          
+
+          mkdir -p android/app
+          cp google-services.json android/app/google-services.json
+          test -s android/app/google-services.json
+
       - name: Build Signed APK
         shell: bash
         env:
