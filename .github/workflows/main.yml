@@ -557,6 +557,105 @@ jobs:
           PY
 
           npx cap copy android
+          
+      - name: Configure Firebase Analytics
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f google-services.json || {
+            echo "ERROR: google-services.json missing from repository root"
+            exit 1
+          }
+
+          mkdir -p android/app
+          cp google-services.json android/app/google-services.json
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+
+          config = json.loads(Path("google-services.json").read_text())
+
+          package = "com.interexive.easy"
+          clients = config.get("client", [])
+
+          if not any(
+              c.get("client_info", {})
+               .get("android_client_info", {})
+               .get("package_name") == package
+              for c in clients
+          ):
+              raise SystemExit("Firebase package name mismatch!")
+
+          root = Path("android/build.gradle")
+          app = Path("android/app/build.gradle")
+
+          root_text = root.read_text()
+          app_text = app.read_text()
+
+          def find_block(text, start):
+              opening = text.index("{", start)
+              depth = 0
+              for i in range(opening, len(text)):
+                  if text[i] == "{":
+                      depth += 1
+                  elif text[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return opening, i
+              raise ValueError("Unclosed Gradle block")
+
+          bs = root_text.find("buildscript")
+          if bs < 0:
+              raise SystemExit("Existing buildscript block not found")
+
+          _, bs_end = find_block(root_text, bs)
+          section = root_text[bs:bs_end + 1]
+          dep = section.find("dependencies")
+
+          if dep < 0:
+              raise SystemExit("Buildscript dependencies not found")
+
+          _, dep_end = find_block(section, dep)
+
+          if "com.google.gms:google-services" not in section:
+              section = (
+                  section[:dep_end] +
+                  "\n        classpath 'com.google.gms:google-services:4.6.0'\n    " +
+                  section[dep_end:]
+              )
+
+          root_text = root_text[:bs] + section + root_text[bs_end + 1:]
+          root.write_text(root_text)
+
+          dep = app_text.find("dependencies")
+          if dep < 0:
+              raise SystemExit("App dependencies block not found")
+
+          _, dep_end = find_block(app_text, dep)
+
+          firebase = """
+              implementation platform('com.google.firebase:firebase-bom:35.3.0')
+              implementation 'com.google.firebase:firebase-analytics'
+          """
+
+          if "firebase-analytics" not in app_text:
+              app_text = (
+                  app_text[:dep_end] +
+                  firebase +
+                  "\n    " +
+                  app_text[dep_end:]
+              )
+
+          if "com.google.gms.google-services" not in app_text:
+              app_text += "\napply plugin: 'com.google.gms.google-services'\n"
+
+          app.write_text(app_text)
+
+          print("Firebase Analytics configured successfully.")
+          PY
+          
       - name: Build Signed APK
         shell: bash
         env:
