@@ -562,13 +562,30 @@ jobs:
         run: |
           set -euo pipefail
 
-          # The uploaded Firebase file must be named exactly google-services.json
-          # and placed in the repository root.
-          FIREBASE_JSON=google-services.json
-          test -f "$FIREBASE_JSON" || {
-            echo "ERROR: google-services.json missing from repository root."
+          # Find the exact Firebase filename anywhere in the checked-out repository.
+          # The file may be in the root or inside a folder, but its name must be
+          # google-services.json. GitHub must have committed it to this branch.
+          mapfile -t FIREBASE_FILES < <(find . -type f -name 'google-services.json' \
+            -not -path './.git/*' \
+            -not -path './android/*' \
+            -not -path './www/*' | sort)
+
+          if [ "${#FIREBASE_FILES[@]}" -eq 0 ]; then
+            echo "ERROR: google-services.json was not found in the checked-out repository."
+            echo "Files with similar names found (if any):"
+            find . -type f -iname '*google*services*.json' -not -path './.git/*' -print || true
+            echo "Check that google-services.json is committed to the main branch."
             exit 1
-          }
+          fi
+
+          if [ "${#FIREBASE_FILES[@]}" -gt 1 ]; then
+            echo "ERROR: More than one google-services.json found. Keep only the correct one."
+            printf '%s\n' "${FIREBASE_FILES[@]}"
+            exit 1
+          fi
+
+          FIREBASE_JSON="${FIREBASE_FILES[0]}"
+          echo "Using Firebase config: $FIREBASE_JSON"
 
           python3 - "$FIREBASE_JSON" <<'PY'
           from pathlib import Path
