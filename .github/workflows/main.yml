@@ -381,7 +381,6 @@ jobs:
 
           html_path = Path("www/index.html")
           html = html_path.read_text()
-          marker = "<!-- UNITY_ADS_CONTROL_PANEL -->"
           addon = r'''
           <!-- INTEREXIVE_ADS_START -->
           <style>
@@ -557,26 +556,34 @@ jobs:
           PY
 
           npx cap copy android
-                - name: Configure Firebase Analytics
+
+      - name: Configure Firebase Analytics
         shell: bash
         run: |
           set -euo pipefail
 
-          test -f google-services.json || {
-            echo "ERROR: google-services.json missing from repository root"
+          # Accept either filename in the repository root. The Android app
+          # always receives the exact required name: app/google-services.json.
+          if [ -f google-services.json ]; then
+            FIREBASE_JSON=google-services.json
+          elif [ -f 'google-services (2).json' ]; then
+            FIREBASE_JSON='google-services (2).json'
+          else
+            echo "ERROR: Put google-services.json or google-services (2).json in the repository root."
             exit 1
-          }
+          fi
 
-          python3 - <<'PY'
+          python3 - "$FIREBASE_JSON" <<'PY'
           from pathlib import Path
           import json
           import re
+          import sys
 
           PACKAGE_NAME = "com.interexive.easy"
           GOOGLE_SERVICES_VERSION = "4.6.0"
           FIREBASE_BOM_VERSION = "35.3.0"
 
-          json_file = Path("google-services.json")
+          json_file = Path(sys.argv[1])
           root_file = Path("android/build.gradle")
           app_file = Path("android/app/build.gradle")
 
@@ -584,7 +591,11 @@ jobs:
               if not file.is_file():
                   raise SystemExit(f"Required file not found: {file}")
 
-          config = json.loads(json_file.read_text(encoding="utf-8"))
+          try:
+              config = json.loads(json_file.read_text(encoding="utf-8"))
+          except json.JSONDecodeError as error:
+              raise SystemExit(f"Firebase JSON is invalid: {error}")
+
           clients = config.get("client", [])
           package_matches = any(
               client.get("client_info", {})
@@ -596,7 +607,7 @@ jobs:
           if not package_matches:
               raise SystemExit(
                   "Firebase package name mismatch. "
-                  f"Expected {PACKAGE_NAME} in google-services.json."
+                  f"Expected {PACKAGE_NAME} in {json_file.name}."
               )
 
           def find_block(text, keyword, search_from=0):
@@ -618,8 +629,9 @@ jobs:
                           return start, opening, index
               raise SystemExit(f"Unclosed {keyword} {{ block")
 
-          # Add/update the plugin in the EXISTING root buildscript block.
-          # Do not create another buildscript block.
+          # Add/update the plugin in the existing root buildscript block.
+          # This avoids creating a second buildscript block or placing it
+          # after a plugins block.
           root_text = root_file.read_text(encoding="utf-8")
           _, bs_open, bs_close = find_block(root_text, "buildscript")
           buildscript_text = root_text[bs_open + 1:bs_close]
@@ -627,7 +639,7 @@ jobs:
           dependencies_text = buildscript_text[dep_open + 1:dep_close]
 
           classpath_pattern = re.compile(
-              r"""(?m)^[ \t]*classpath[ \t]+["']com\.google\.gms:google-services:[^"']+["'][ \t]*$"""
+              r"(?m)^[ \t]*classpath[ \t]+[\"']com\.google\.gms:google-services:[^\"']+[\"'][ \t]*$"
           )
           classpath_line = (
               "        classpath 'com.google.gms:google-services:"
@@ -640,14 +652,11 @@ jobs:
                   classpath_line, dependencies_text
               )
           else:
-              close_indent_match = re.search(r"\n([ \t]*)$", dependencies_text)
-              close_indent = close_indent_match.group(1) if close_indent_match else "    "
               dependencies_text = (
                   dependencies_text.rstrip()
                   + "\n"
                   + classpath_line
-                  + "\n"
-                  + close_indent
+                  + "\n    "
               )
 
           buildscript_text = (
@@ -662,45 +671,30 @@ jobs:
           )
           root_file.write_text(root_text, encoding="utf-8")
 
-          # Add/update Firebase Analytics dependencies in app/build.gradle.
+          # Add Firebase BoM and Analytics SDK to app/build.gradle.
           app_text = app_file.read_text(encoding="utf-8")
           _, app_dep_open, app_dep_close = find_block(app_text, "dependencies")
           app_dependencies = app_text[app_dep_open + 1:app_dep_close]
 
-          bom_pattern = re.compile(
-              r"com\.google\.firebase:firebase-bom:[0-9.]+"
-          )
+          bom_coordinate = "com.google.firebase:firebase-bom:" + FIREBASE_BOM_VERSION
+          bom_pattern = re.compile(r"com\.google\.firebase:firebase-bom:[0-9.]+")
           if bom_pattern.search(app_dependencies):
-              app_dependencies = bom_pattern.sub(
-                  "com.google.firebase:firebase-bom:" + FIREBASE_BOM_VERSION,
-                  app_dependencies,
-                  count=1,
-              )
+              app_dependencies = bom_pattern.sub(bom_coordinate, app_dependencies, count=1)
           else:
-              indent_match = re.search(r"(?m)^([ \t]+)\S", app_dependencies)
-              entry_indent = indent_match.group(1) if indent_match else "    "
-              close_indent_match = re.search(r"\n([ \t]*)$", app_dependencies)
-              close_indent = close_indent_match.group(1) if close_indent_match else ""
               app_dependencies = (
                   app_dependencies.rstrip()
-                  + "\n"
-                  + entry_indent
-                  + "implementation platform('com.google.firebase:firebase-bom:"
-                  + FIREBASE_BOM_VERSION
-                  + "')"
-                  + "\n"
-                  + close_indent
+                  + "\n    implementation platform('"
+                  + bom_coordinate
+                  + "')\n"
               )
 
-          if "com.google.firebase:firebase-analytics" not in app_dependencies:
-              indent_match = re.search(r"(?m)^([ \t]+)\S", app_dependencies)
-              entry_indent = indent_match.group(1) if indent_match else "    "
+          analytics_pattern = re.compile(
+              r"com\.google\.firebase:firebase-analytics(?::[^\"']+)?"
+          )
+          if not analytics_pattern.search(app_dependencies):
               app_dependencies = (
                   app_dependencies.rstrip()
-                  + "\n"
-                  + entry_indent
-                  + "implementation 'com.google.firebase:firebase-analytics'"
-                  + "\n"
+                  + "\n    implementation 'com.google.firebase:firebase-analytics'\n"
               )
 
           app_text = (
@@ -709,23 +703,21 @@ jobs:
               + app_text[app_dep_close:]
           )
 
-          # Apply the Google Services plugin at app level, only if not already applied.
+          # Apply the Google Services plugin at app level only once.
           plugin_pattern = re.compile(
-              r"""(?m)^[ \t]*(?:apply[ \t]+plugin[ \t]*:[ \t]*["']com\.google\.gms\.google-services["']|id[ \t]*\(?[ \t]*["']com\.google\.gms\.google-services["'])"""
+              r"(?m)^[ \t]*(?:apply[ \t]+plugin[ \t]*:[ \t]*[\"']com\.google\.gms\.google-services[\"']|id[ \t]*\(?[ \t]*[\"']com\.google\.gms\.google-services[\"'])"
           )
           if not plugin_pattern.search(app_text):
-              app_text = (
-                  app_text.rstrip()
-                  + "\n\napply plugin: 'com.google.gms.google-services'\n"
-              )
+              app_text = app_text.rstrip() + "\n\napply plugin: 'com.google.gms.google-services'\n"
 
           app_file.write_text(app_text, encoding="utf-8")
           print("Firebase Analytics Gradle configuration completed.")
           PY
 
           mkdir -p android/app
-          cp google-services.json android/app/google-services.json
+          cp "$FIREBASE_JSON" android/app/google-services.json
           test -s android/app/google-services.json
+          echo "Firebase config copied to android/app/google-services.json"
 
       - name: Build Signed APK
         shell: bash
