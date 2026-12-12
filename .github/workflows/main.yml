@@ -562,16 +562,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Accept either filename in the repository root. The Android app
-          # always receives the exact required name: app/google-services.json.
-          if [ -f google-services.json ]; then
-            FIREBASE_JSON=google-services.json
-          elif [ -f 'google-services (2).json' ]; then
-            FIREBASE_JSON='google-services (2).json'
-          else
-            echo "ERROR: Put google-services.json or google-services (2).json in the repository root."
+          # The uploaded Firebase file must be named exactly google-services.json
+          # and placed in the repository root.
+          FIREBASE_JSON=google-services.json
+          test -f "$FIREBASE_JSON" || {
+            echo "ERROR: google-services.json missing from repository root."
             exit 1
-          fi
+          }
 
           python3 - "$FIREBASE_JSON" <<'PY'
           from pathlib import Path
